@@ -669,3 +669,26 @@ h4 { font-size: 15px; margin: 18px 0 6px; color: var(--text-secondary); }
 .share-track { flex: 1; height: 8px; border-radius: 4px; background: var(--surface-0);
                border: 1px solid var(--border); overflow: hidden; }
 .share-bar { height: 100%; background: var(--sev); }
+
+/* Severity lines on the fan chart: the levels a week has to break through. */
+.chart .fan-sev { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.8; }
+.chart .fan-sev-label { fill: var(--text-muted); font-size: 11px; }
+
+/* Recommendations tab. */
+.rec-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.rec-card { border: 1px solid var(--border); border-left: 4px solid var(--sev); border-radius: 10px;
+            padding: 10px 14px; background: var(--surface-1); cursor: pointer; }
+.rec-card:hover { border-color: var(--text-muted); border-left-color: var(--sev); }
+.rec-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.rec-name { font-weight: 650; font-size: 15px; }
+.rec-why { font-size: 13px; color: var(--text-secondary); margin: 6px 0 4px; }
+.rec-card ul { margin: 4px 0 0 18px; padding: 0; }
+.rec-card li { font-size: 13px; margin: 2px 0; }
+.rec-card .rec-new { font-weight: 600; }
+.rec-levels { font-size: 12px; color: var(--text-muted); margin-top: 6px; }
+.chart.map .area.tier-good { fill: var(--good); }
+.chart.map .area.tier-warning { fill: var(--warning); }
+.chart.map .area.tier-serious { fill: var(--serious); }
+.chart.map .area.tier-critical { fill: var(--critical); }
+.rec-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 6px 0 10px; }
+.basis-block .form-group { margin-bottom: 0; }

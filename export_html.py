@@ -57,7 +57,8 @@ STATIC_JS = r"""
   function root() { return document.querySelector(".mode-root:not([hidden])"); }
   function find(r, id) { return r ? r.querySelector('[id="' + id + '"]') : null; }
   function value(r, id) {
-    var el = find(r, id);
+    // The severity-lines switch sits in the top bar, outside both audiences' roots.
+    var el = id === "basis" ? document.getElementById("basis") : find(r, id);
     if (!el) return null;
     if (el.tagName === "SELECT" || el.type === "range") return el.value;
     if (el.type === "checkbox") return el.checked ? "on" : "off";
@@ -102,7 +103,7 @@ STATIC_JS = r"""
       kids.forEach(function (v) { v.hidden = v !== hit; });
     });
     var shown = ticked(r);
-    r.querySelectorAll('.slot[data-for="area,models"]').forEach(function (slot) {
+    r.querySelectorAll('.slot[data-for="area,models,basis"]').forEach(function (slot) {
       Object.keys(CFG.classes).forEach(function (m) {
         slot.classList.toggle("hide-" + CFG.classes[m], shown.indexOf(m) < 0);
       });
@@ -156,6 +157,7 @@ STATIC_JS = r"""
   document.addEventListener("change", function (e) {
     var t = e.target;
     if (t.id === "audience") { switchMode(t.value); return; }
+    if (t.id === "basis") { document.querySelectorAll(".mode-root").forEach(update); return; }
     var r = t.closest && t.closest(".mode-root");
     if (!r) return;
     if (AREA_INPUTS.indexOf(t.id) >= 0)
@@ -256,6 +258,7 @@ def build(data_dir: Path | None = None, *, made: dt.date | None = None) -> str:
 
     B, CHI = A.B, A.CHI
     hmax = max(B.horizons)
+    bases = list(A.D.BASES)
     order = A.lead_first(B.models)
 
     # Each variant's content is stored once as a <template> (inert until used; views
@@ -289,15 +292,17 @@ def build(data_dir: Path | None = None, *, made: dt.date | None = None) -> str:
 
         def out(name: str):
             if name in ("boston_map", "boston_ranked"):
-                block = A.map_block if name == "boston_map" else A.ranked_block
-                args = (None, "area_click") if name == "boston_map" else ("area_click",)
-                return slot("h", ((str(h), block(B, h, *args)) for h in range(0, hmax + 1)))
+                if name == "boston_map":
+                    return slot("h,basis", ((f"{h}|{b}", A.map_block(B, h, None, "area_click", b))
+                                            for h in range(0, hmax + 1) for b in bases))
+                return slot("h,basis", ((f"{h}|{b}", A.ranked_block(B, h, "area_click", basis=b))
+                                        for h in range(0, hmax + 1) for b in bases))
             if name == "boston_citywide":
                 return A.citywide_block(m)
             if name == "detail_body":
-                return slot("area,models", (
-                    (f"{a}|{lead}", A.detail_html(a, order[order.index(lead):]))
-                    for a in B.areas for lead in order))
+                return slot("area,models,basis", (
+                    (f"{a}|{lead}|{b}", A.detail_html(a, order[order.index(lead):], b))
+                    for a in B.areas for lead in order for b in bases))
             if name == "detail_ribbons":
                 if B.season_roles():
                     return slot("area,ribbon_set", ((f"{a}|{w}", A.ribbons_block(B, a, w))
@@ -315,17 +320,20 @@ def build(data_dir: Path | None = None, *, made: dt.date | None = None) -> str:
                     slot("drv_area,drv_h", ((f"{a}|{h}", A.drivers_bottom(a, h, analyst))
                                             for a, h in pairs)))
             if name == "multiples":
-                return slot("sort,shared", ((f"{s}|{'on' if on else 'off'}", A.multiples_html(s, on))
-                                            for s in A.SORTS for on in (True, False)))
+                return slot("sort,shared,basis", (
+                    (f"{s}|{'on' if on else 'off'}|{b}", A.multiples_html(s, on, b))
+                    for s in A.SORTS for on in (True, False) for b in bases))
             if name == "sev_overview":
                 # Same pieces as app.severity_overview; the grid is the same for every
                 # line and week, and the page script marks the chosen neighborhood.
                 return ui.div(
-                    slot("sev_line,sev_h", ((f"{line}|{h}", A.severity_table(B, None, line, h))
-                                            for line, _ in A.C.SEV_LINES for h in B.horizons)),
-                    A.severity_grid_block(B, None))
+                    slot("sev_line,sev_h,basis", (
+                        (f"{line}|{h}|{b}", A.severity_table(B, None, line, h, b))
+                        for line, _ in A.C.SEV_LINES for h in B.horizons for b in bases)),
+                    slot("basis", ((b, A.severity_grid_block(B, None, b)) for b in bases)))
             if name == "sev_detail":
-                return slot("sev_area", ((a, A.severity_area_block(B, a)) for a in B.areas))
+                return slot("sev_area,basis", ((f"{a}|{b}", A.severity_area_block(B, a, b))
+                                               for a in B.areas for b in bases))
             if name == "record":
                 return A.record_body(B, m)
             if name in ("chi_map", "chi_ranked"):

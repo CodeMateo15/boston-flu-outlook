@@ -78,6 +78,13 @@ SEVERITY_Z = {"IT50": 0.0, "IT90": 1.2816, "IT98": 2.0537}
 # Seasons the lines are never fitted on: COVID-19 truncated 2019-20 and
 # suppressed the next two, as in the paper's severity analysis.
 COVID_SEASONS = ("2019-20", "2020-21", "2021-22")
+# The lines are fitted on the post-COVID seasons only (the paper's "post_covid"
+# set, 2022-23 on), rolled forward each year to every completed season since.
+FIRST_REFERENCE = "2022-23"
+# Which lines a week is rated against: one citywide set for every area (the
+# research plots' lines), or each area's own, fitted on its own weeks.
+BASES = {"city": "Citywide lines", "own": "Each neighborhood's own lines"}
+DEFAULT_BASIS = "city"
 MEM_POOL = 30  # values pooled across seasons, as the mem R package sizes it
 
 
@@ -177,10 +184,10 @@ class CityData:
         return str(f["trust"].iloc[0]) if len(f) and "trust" in f else "not backtested"
 
     # --- context ---------------------------------------------------------------
-    def level(self, area: str | None, value: float) -> str | None:
-        """A week's level: against this area's intensity lines (the same ones the
-        Severity tab draws), or the city's fixed cut points where it publishes a
-        graded scale."""
+    def level(self, area: str | None, value: float, basis: str = DEFAULT_BASIS) -> str | None:
+        """A week's level: against the intensity lines `basis` picks (citywide, or
+        this area's own; the Severity tab draws both), or the city's fixed cut
+        points where it publishes a graded scale."""
         if value is None or not np.isfinite(value):
             return None
         if "fixed_levels" in self.info:
@@ -188,7 +195,7 @@ class CityData:
             return LEVELS[sum(value >= c for c in cuts)]
         if area is not None and area not in self.history.columns:
             return None
-        return self.severity_class(value, area)
+        return self.severity_class(value, area, basis)
 
     def seasons(self, series: pd.Series | None = None) -> dict[str, pd.Series]:
         """A weekly series (default: the citywide average) by week of season, per
@@ -298,19 +305,25 @@ class CityData:
     # --- how severe the season is ----------------------------------------------------
     # Citywide when `area` is None, otherwise against that area's own history.
     def reference_seasons(self, area: str | None = None) -> dict[str, pd.Series]:
-        """The seasons the intensity lines are fitted on: every earlier season with
-        data, less the COVID-19 ones."""
+        """The seasons the intensity lines are fitted on: every completed season
+        since COVID-19 (2022-23 on), as the paper's post-COVID set."""
         current = self.season_label(self.origin)
         series = self.seasons(None if area is None else self.history[area])
         return {label: s for label, s in series.items()
-                if label < current and label not in COVID_SEASONS}
+                if FIRST_REFERENCE <= label < current and label not in COVID_SEASONS}
 
-    def severity_thresholds(self, area: str | None = None) -> dict:
+    def severity_thresholds(self, area: str | None = None, basis: str = "own") -> dict:
         """Intensity thresholds by the moving epidemic method, following the mem R
         package's defaults as the paper does: pool each reference season's k
         highest weeks, k = round(30 / seasons); in logs, IT_p = exp(mean +
         t_p(m-1) * sqrt(1 + 1/m) * SD), the one-sided upper limit for one more
-        week, at CDC's levels (Vega et al. 2013; Biggerstaff et al. 2018)."""
+        week, at CDC's levels (Vega et al. 2013; Biggerstaff et al. 2018).
+
+        With basis "city" every area gets the citywide lines; with "own" (the
+        default here, so `severity_thresholds(area)` means that area's own lines)
+        each area gets lines fitted on its own weeks."""
+        if basis == "city":
+            area = None
         if area not in self._severity:
             ref = self.reference_seasons(area)
             k = max(1, round(MEM_POOL / len(ref)))
@@ -326,24 +339,27 @@ class CityData:
                 "its": {key: float(np.exp(mu + c * sigma) - shift) for key, c in mult.items()}}
         return self._severity[area]
 
-    def severity_class(self, value: float, area: str | None = None) -> str | None:
+    def severity_class(self, value: float, area: str | None = None,
+                       basis: str = DEFAULT_BASIS) -> str | None:
         if value is None or not np.isfinite(value):
             return None
-        its = self.severity_thresholds(area)["its"]
+        its = self.severity_thresholds(area, basis)["its"]
         return LEVELS[sum(value >= its[k] for k in SEVERITY_Z)]
 
-    def season_severity(self, area: str | None = None) -> pd.DataFrame:
-        """Every season's peak, when it came, and its class. `role` is "used" (in
-        the thresholds), "current", or "skipped"."""
+    def season_severity(self, area: str | None = None,
+                        basis: str = DEFAULT_BASIS) -> pd.DataFrame:
+        """Every season's peak, when it came, and its class against the lines
+        `basis` picks. `role` is "used" (in those lines), "current", or "skipped"."""
         series = (self.citywide() if area is None else self.history[area]).dropna()
-        used, current = self.reference_seasons(area), self.season_label(self.origin)
+        used = self.reference_seasons(None if basis == "city" else area)
+        current = self.season_label(self.origin)
         rows = []
         for label, s in self.seasons(series).items():
             year = int(label[:4])
             span = series[(series.index >= f"{year}-08-01") & (series.index < f"{year + 1}-08-01")]
             rows.append({"season": label, "peak": float(s.max()), "peak_week": int(s.idxmax()),
                          "peak_date": span.idxmax(), "weeks": len(s),
-                         "cls": self.severity_class(s.max(), area),
+                         "cls": self.severity_class(s.max(), area, basis),
                          "role": "current" if label == current else "used" if label in used
                          else "skipped"})
         return pd.DataFrame(rows).sort_values("season").reset_index(drop=True)

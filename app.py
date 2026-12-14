@@ -18,6 +18,7 @@ from shiny import App, reactive, render, ui
 
 from core import charts as C
 from core import data as D
+from core import recommend as R
 from core import vocab as V
 
 # Resolved from this file, not the working directory: the deploy target does
@@ -152,7 +153,8 @@ def preview_banner(city: D.CityData):
 
 # --- blocks shared by Boston and Chicago -----------------------------------------------
 
-def map_block(city: D.CityData, h: int, selected: str | None, input_id: str):
+def map_block(city: D.CityData, h: int, selected: str | None, input_id: str,
+              basis: str = D.DEFAULT_BASIS):
     values = city.at(D.PRIMARY, h)
     latest = city.latest()
     rows = city.rows(D.PRIMARY)
@@ -167,9 +169,10 @@ def map_block(city: D.CityData, h: int, selected: str | None, input_id: str):
             if len(r):
                 r = r.iloc[0]
                 lines.append(f"Forecast for {week_span(r['target_date'])}: {city.fmt(r['predicted'])}")
-                lines.append(f"95% range {city.fmt(r['lower'])}–{city.fmt(r['upper'])}")
+                lines.append(f"Likely range (50%): {city.fmt(r['q0.250'])}–{city.fmt(r['q0.750'])}")
+                lines.append(f"Plausible range (95%): {city.fmt(r['lower'])}–{city.fmt(r['upper'])}")
                 lines.append(f"Now: {city.fmt(latest.get(area))}")
-        lvl = city.level(area, v)
+        lvl = city.level(area, v, basis)
         if lvl:
             lines.append(f"Level: {lvl}")
         lines.append("Click for details")
@@ -183,9 +186,12 @@ def map_block(city: D.CityData, h: int, selected: str | None, input_id: str):
                   ui.HTML(C.legend_bins(BINS[city.key], city.fmt, city.info["unit_short"])))
 
 
-def ranked_block(city: D.CityData, h: int, input_id: str, limit: int | None = None):
+def ranked_block(city: D.CityData, h: int, input_id: str, limit: int | None = None,
+                 basis: str = D.DEFAULT_BASIS):
     values = city.at(D.PRIMARY, h)
     latest = city.latest()
+    fc = city.rows(D.PRIMARY)
+    fc = fc[fc["horizon"] == h].set_index("area")
     order = values.sort_values(ascending=False, na_position="last")
     top = max(order.max(), 1e-9)
     items = []
@@ -193,7 +199,7 @@ def ranked_block(city: D.CityData, h: int, input_id: str, limit: int | None = No
         width = 0 if not np.isfinite(v) else max(2, 100 * v / top)
         change = (v / latest[area] - 1) if h and np.isfinite(v) and latest.get(area, 0) > 0 else np.nan
         chg = "" if not np.isfinite(change) else f"{change * 100:+.0f}%"
-        lvl = city.level(area, v)
+        lvl = city.level(area, v, basis)
         items.append(ui.tags.li(
             ui.span(short(city, area), class_="nm"),
             ui.div(ui.div(class_="bar", style=f"width:{width:.0f}%"), class_="bar-track"),
@@ -202,21 +208,42 @@ def ranked_block(city: D.CityData, h: int, input_id: str, limit: int | None = No
             ui.span(level_pill(lvl), class_="lvl"),
             **{"data-area": area, "data-input": input_id, "tabindex": "0",
                "data-tip": f"{short(city, area)}\n{city.fmt(v)} {city.info['unit_short']}"
+                           + (f"\n{C.ranges(fc.loc[area], city.fmt)}" if area in fc.index else "")
                            + (f"\n{chg} vs now" if chg else "")
                            + (f"\nLevel: {lvl}" if lvl else "")}))
     more = (ui.p(f"Top {limit} of {len(order)} shown; the map has them all.", class_="note")
             if limit and len(order) > limit else None)
-    return ui.div(ui.tags.ul(*items, class_="ranked"), more)
+    return ui.div(ui.tags.ul(*items, class_="ranked"), more, lines_note(city, h, basis))
 
 
-def fan_block(city: D.CityData, area: str | None, models: list[str], title: str, blurb: str):
+def basis_words(city: D.CityData, basis: str) -> str:
+    """What a level is measured against, for a note under a pill."""
+    if "fixed_levels" in city.info:
+        return "Chicago's published activity bands"
+    if basis == "city":
+        its = city.severity_thresholds(None)["its"]
+        return ("the citywide severity lines (moderate from " + city.fmt(its["IT50"])
+                + ", high from " + city.fmt(its["IT90"]) + ", very high from "
+                + city.fmt(its["IT98"]) + ")")
+    return f"each {city.info['area_word']}'s own severity lines, from its own past seasons"
+
+
+def lines_note(city: D.CityData, h: int, basis: str):
+    what = "the week shown" if h else "the latest reported week"
+    return ui.p(f"Levels rate {what} against {basis_words(city, basis)}. Switch "
+                "“Severity lines” at the top to change this; the Severity tab explains both.",
+                class_="note") if "fixed_levels" not in city.info else None
+
+
+def fan_block(city: D.CityData, area: str | None, models: list[str], title: str, blurb: str,
+              lines: dict[str, float] | None = None):
     hist = city.citywide() if area is None else city.history[area]
     if area is None:
         forecasts = {m: city.citywide_forecast(m) for m in models}
     else:
         forecasts = {m: city.rows(m, area) for m in models}
     svg = C.fan_chart(hist, forecasts, unit=city.info["unit_short"], fmt=city.fmt,
-                      cap=city.info.get("cap"))
+                      cap=city.info.get("cap"), lines=lines)
     return ui.div(ui.h3(title), ui.p(blurb, class_="blurb"), legend(models), ui.HTML(svg),
                   class_="chart-card")
 
@@ -517,6 +544,10 @@ def live_slider(id: str, label: str, lo: int, hi: int, value: int, interval: int
                            animate=ui.AnimationOptions(interval=interval, loop=False))
 
 
+BASIS_CHOICES = {"city": "Citywide (same for every neighborhood)",
+                 "own": "Each neighborhood's own history"}
+
+
 def topbar(theme=None):
     """`theme` replaces the dark-mode switch (export_html.py passes a plain button,
     since the switch is a bslib web component that needs the Shiny runtime)."""
@@ -531,6 +562,8 @@ def topbar(theme=None):
                     "illness spreads between neighboring areas.", class_="brand-sub"),
                ui.div(*chips, class_="fresh"), class_="brand-block"),
         ui.div(ui.input_select("audience", "I am viewing as", V.MODES, selected="briefing"),
+               ui.div(ui.input_select("basis", "Severity lines", BASIS_CHOICES,
+                                      selected=D.DEFAULT_BASIS), class_="basis-block"),
                ui.div(ui.tags.label("Theme", class_="theme-label"),
                       theme if theme is not None else ui.input_dark_mode(id="theme", mode="light"),
                       class_="theme-block"),
@@ -630,6 +663,7 @@ def build_tabs(m: str, area: str, ribbon_set: str = "all", *, out=ui.output_ui,
             value="drivers") if B.has_drivers else None,
         "severity": ui.nav_panel(V.TAB_TITLES["severity"], severity_panel(B, m, area, out=out),
                                  value="severity"),
+        "actions": ui.nav_panel(V.TAB_TITLES["actions"], actions_panel(B), value="actions"),
         "all": ui.nav_panel(
             V.TAB_TITLES["all"],
             preview_banner(B),
@@ -668,16 +702,23 @@ def lead_first(models: list[str]) -> list[str]:
     return sorted(models, key=lambda m: (m == "persistence", m != D.PRIMARY))
 
 
-def detail_html(area: str, models: list[str]):
+def sev_lines(city: D.CityData, area: str | None, basis: str) -> dict[str, float]:
+    """The three severity lines by name, for drawing on a chart."""
+    its = city.severity_thresholds(area, basis)["its"]
+    return {name: its[k] for k, name in C.SEV_LINES}
+
+
+def detail_html(area: str, models: list[str], basis: str = D.DEFAULT_BASIS):
     models = lead_first(models)
     rows = B.rows(models[0], area)
     now = B.latest()[area]
     first, last = rows.iloc[0], rows.iloc[-1]
-    lvl_now = B.level(area, now)
+    lvl_now = B.level(area, now, basis)
+    against = "against the citywide lines" if basis == "city" else "for this neighborhood"
     reported = (
         f"In <strong>{short(B, area)}</strong>, {B.fmt(now)} {B.info['unit_short']} were "
         f"reported for the week of {week_span(B.origin)} ({(lvl_now or 'unrated').lower()} "
-        f"for this neighborhood). ")
+        f"{against}). ")
     if models[0] == "persistence":
         sentence = reported + (
             "“Same as last week” carries that number forward unchanged to every week "
@@ -703,7 +744,11 @@ def detail_html(area: str, models: list[str]):
         ui.div(ui.span("Past-season check, 1 week ahead:", class_="note"), badges),
         fan_block(B, area, models, f"{short(B, area)}: the next four weeks",
                   f"{B.info['unit'].capitalize()}. The vertical line is the latest "
-                  "reported week; hover anywhere for that week's numbers."))
+                  "reported week; hover anywhere for that week's numbers. Dashed lines are "
+                  + ("the citywide severity lines" if basis == "city"
+                     else "this neighborhood's own severity lines")
+                  + " (shown when in range): a week above one is at that level.",
+                  lines=sev_lines(B, area, basis)))
 
 
 def drivers_top(area: str, h: int, analyst: bool):
@@ -728,7 +773,7 @@ def drivers_body(area: str, h: int, analyst: bool):
 SORTS = {"rise": "Fastest rising", "now": "Highest now", "name": "A–Z"}
 
 
-def multiples_html(sort: str, shared: bool):
+def multiples_html(sort: str, shared: bool, basis: str = D.DEFAULT_BASIS):
     latest = B.latest()
     hmax = max(B.horizons)
     ahead = B.at(D.PRIMARY, hmax)
@@ -749,12 +794,13 @@ def multiples_html(sort: str, shared: bool):
                    ui.span(f"{B.fmt(latest[area])} → {B.fmt(ahead[area])}", class_="mini-val"),
                    class_="mini-head"),
             ui.HTML(C.spark(B.history[area], f, ymax=top * 1.05)),
-            ui.div(ui.span(level_pill(B.level(area, latest[area]))),
+            ui.div(ui.span(level_pill(B.level(area, latest[area], basis))),
                    ui.span(f"{arrow} {g * 100:+.0f}% in {hmax} wk" if np.isfinite(g) else ""),
                    class_="mini-foot"),
             class_="mini", **{"data-area": area, "data-input": "area_click", "tabindex": "0",
                               "data-tip": f"{short(B, area)}\nNow {B.fmt(latest[area])}, "
-                                          f"in {hmax} weeks {B.fmt(ahead[area])}"}))
+                                          f"in {hmax} weeks {B.fmt(ahead[area])}"
+                                          + (f"\n{C.ranges(f.iloc[-1], B.fmt)}" if len(f) else "")}))
     return ui.div(*cards, class_="multiples")
 
 
@@ -768,7 +814,9 @@ def citywide_block(m: str):
     models = [D.PRIMARY] + (["persistence"] if m == "analyst" else [])
     return fan_block(B, None, models, "Citywide",
                      f"Average across the {len(B.areas)} neighborhoods, "
-                     f"{B.info['unit']}. Hover for weekly values.")
+                     f"{B.info['unit']}. Hover for weekly values. Dashed lines are the "
+                     "citywide severity lines (shown when in range).",
+                     lines=sev_lines(B, None, "city"))
 
 
 def table_frame(city: D.CityData, model: str) -> pd.DataFrame:
@@ -791,6 +839,7 @@ def server(input, output, session):
     sel_zip = reactive.value(None)
 
     mode = reactive.calc(lambda: input.audience() or "briefing")
+    basis = reactive.calc(lambda: input.basis() if input.basis() in D.BASES else D.DEFAULT_BASIS)
 
     # --- tab shell, rebuilt when the audience changes -------------------------
     @render.ui
@@ -869,11 +918,11 @@ def server(input, output, session):
     # --- outlook ------------------------------------------------------------------
     @render.ui
     def boston_map():
-        return map_block(B, int(input.h() or 0), None, "area_click")
+        return map_block(B, int(input.h() or 0), None, "area_click", basis())
 
     @render.ui
     def boston_ranked():
-        return ranked_block(B, int(input.h() or 0), "area_click")
+        return ranked_block(B, int(input.h() or 0), "area_click", basis=basis())
 
     @render.ui
     def boston_citywide():
@@ -886,7 +935,7 @@ def server(input, output, session):
         if area not in B.areas:
             area = B.areas[0]
         models = [m for m in (input.models() or [D.PRIMARY]) if m in B.models] or [D.PRIMARY]
-        return detail_html(area, models)
+        return detail_html(area, models, basis())
 
     @render.ui
     def detail_ribbons():
@@ -908,7 +957,7 @@ def server(input, output, session):
     # --- small multiples -----------------------------------------------------------
     @render.ui
     def multiples():
-        return multiples_html(input.sort() or "rise", bool(input.shared()))
+        return multiples_html(input.sort() or "rise", bool(input.shared()), basis())
 
     # --- severity, by neighborhood -------------------------------------------------------
     def sev_pick() -> str:
@@ -919,11 +968,11 @@ def server(input, output, session):
     def sev_overview():
         line = input.sev_line() if "sev_line" in input else "IT50"
         h = int(input.sev_h()) if "sev_h" in input else max(B.horizons)
-        return severity_overview(B, sev_pick(), line, h)
+        return severity_overview(B, sev_pick(), line, h, basis())
 
     @render.ui
     def sev_detail():
-        return severity_area_block(B, sev_pick())
+        return severity_area_block(B, sev_pick(), basis())
 
     # --- track record ----------------------------------------------------------------
     @render.ui
@@ -1170,9 +1219,10 @@ def formula_block(city: D.CityData, th: dict, table: pd.DataFrame, analyst: bool
         ui.tags.ol(
             ui.tags.li(ui.tags.strong(f"Take each past season's {k} highest weeks"),
                        f", citywide. The method pools about 30 values, so with {seasons} seasons "
-                       f"that is 30 ÷ {seasons} ≈ {k} each, {n} in all. Left out: "
-                       f"{', '.join(left_out)} (COVID-19 cut short or suppressed them) and "
-                       f"{city.season_label(city.origin)} (still running).",
+                       f"that is 30 ÷ {seasons} ≈ {k} each, {n} in all. As in the paper, only "
+                       f"seasons since COVID-19 count ({D.FIRST_REFERENCE} on); left out: "
+                       f"{', '.join(left_out)} and {city.season_label(city.origin)} "
+                       "(still running).",
                        ui.div(*chips, class_="fresh")),
             ui.tags.li(ui.tags.strong("Average them on a log scale."),
                        " Flu seasons differ by multiples, not by fixed amounts, so the logs "
@@ -1246,30 +1296,36 @@ def analogs_block(city: D.CityData, analogs: list[dict], current: str, table: pd
 
 def skipped_notes(table: pd.DataFrame) -> dict[str, str]:
     """Why each grey season in a severity strip is left out of the lines."""
-    return {r.season: ("Left out of the lines: COVID-19 cut it short" if r.season == "2019-20"
-                       else "Left out of the lines: COVID-19 suppressed it")
-            for r in table.itertuples() if r.role == "skipped"}
+    def why(season: str) -> str:
+        if season == "2019-20":
+            return "Left out of the lines: COVID-19 cut it short"
+        if season in D.COVID_SEASONS:
+            return "Left out of the lines: COVID-19 suppressed it"
+        return f"Left out of the lines: before COVID-19 (the lines use {D.FIRST_REFERENCE} on)"
+    return {r.season: why(r.season) for r in table.itertuples() if r.role == "skipped"}
 
 
 def severity_overview(city: D.CityData, selected: str, line: str = "IT50",
-                      horizon: int | None = None):
-    """Every area this season against its own lines, then every area and season."""
-    return ui.div(severity_table(city, selected, line, horizon),
-                  severity_grid_block(city, selected))
+                      horizon: int | None = None, basis: str = D.DEFAULT_BASIS):
+    """Every area this season against the chosen lines, then every area and season."""
+    return ui.div(severity_table(city, selected, line, horizon, basis),
+                  severity_grid_block(city, selected, basis))
 
 
 def severity_table(city: D.CityData, selected: str | None, line: str = "IT50",
-                   horizon: int | None = None):
+                   horizon: int | None = None, basis: str = D.DEFAULT_BASIS):
     horizon = horizon if horizon in city.horizons else max(city.horizons)
     name = dict(C.SEV_LINES)[line].lower()
+    own = basis == "own"
+    its_word = "its" if own else "the"
     target = week_span(city.rows(D.PRIMARY).query("horizon == @horizon")["target_date"].max())
     rows = []
     for a in city.areas:
-        its = city.severity_thresholds(a)["its"]
-        t = city.season_severity(a)
+        its = city.severity_thresholds(a, basis)["its"]
+        t = city.season_severity(a, basis)
         now = t[t["role"] == "current"].iloc[0]
         p = city.exceed_prob(its[line], area=a).get(horizon, np.nan)
-        week = city.level(a, city.history[a].dropna().iloc[-1])
+        week = city.level(a, city.latest()[a], basis)
         rows.append((now.peak / its[line], a, now, its, p, week))
     trs = []
     for share, a, now, its, p, week in sorted(rows, key=lambda r: -r[0]):
@@ -1282,52 +1338,67 @@ def severity_table(city: D.CityData, selected: str | None, line: str = "IT50",
                               ui.span(f"{share:.0%}"), class_="share")),
             ui.tags.td(level_pill(now.cls)),
             ui.tags.td(level_pill(week) if week else "—"),
-            ui.tags.td(" · ".join(city.fmt(its[k]) for k, _ in C.SEV_LINES)),
+            *([ui.tags.td(" · ".join(city.fmt(its[k]) for k, _ in C.SEV_LINES))] if own else []),
             ui.tags.td(C.chance(p)),
             class_="selected" if a == selected else None,
             **{"data-area": a, "data-input": "sev_click", "tabindex": "0"}))
+    heads = [city.info["area_word"].capitalize(), "Highest week this season",
+             f"Share of {its_word} {name} line", "Level of highest week",
+             f"Level of latest week ({week_span(city.origin)})"]
+    if own:
+        heads.append("Its lines (moderate · high · very high)")
+    heads.append(f"Chance above {its_word} {name} line, week of {target}")
+    city_its = city.severity_thresholds(None)["its"]
     return ui.div(
+        ui.p(ui.HTML("Rated against <strong>"
+                     + ("each " + city.info["area_word"] + "'s own lines" if own else
+                        "the citywide lines: " + " · ".join(city.fmt(city_its[k])
+                                                           for k, _ in C.SEV_LINES))
+                     + "</strong> (moderate · high · very high)."), class_="note"),
         ui.div(ui.tags.table(
-            ui.tags.thead(ui.tags.tr(*[ui.tags.th(t) for t in (
-                city.info["area_word"].capitalize(), "Highest week so far",
-                f"Share of its {name} line", "Season so far", "This week's level",
-                "Its lines (moderate · high · very high)",
-                f"Chance above its {name} line, week of {target}")])),
+            ui.tags.thead(ui.tags.tr(*[ui.tags.th(t) for t in heads])),
             ui.tags.tbody(*trs), class_="score-table sev-table"), class_="table-scroll"),
-        ui.p(f"Sorted by how close each is to its own {name} line. The chances come straight "
+        ui.p(f"Sorted by how close each is to {its_word} {name} line. The chances come straight "
              f"from each {city.info['area_word']}'s forecast ranges, so they need no averaging.",
              class_="note"),
-        ui.p(f"This week's level is the pill on the other tabs: the latest week against the "
-             "same lines. The season so far is its highest week against them, so it is never "
-             "below this week's level.", class_="note"))
+        ui.p("“Level of latest week” is the pill on This week (with the slider at 0) and on the "
+             "Neighborhood and All neighborhoods tabs. “Level of highest week” rates the whole "
+             "season so far by its worst week, so it is never below the latest week's level. "
+             "Both follow the “Severity lines” switch at the top of the page.", class_="note"))
 
 
-def severity_grid_block(city: D.CityData, selected: str | None):
-    """Every area and season against its own lines; the same whatever line or week
-    the table above is set to."""
-    tables = {a: city.season_severity(a) for a in sorted(city.areas, key=lambda a: short(city, a))}
-    # Which past season rated high or worse in the most areas, against their own lines.
+def severity_grid_block(city: D.CityData, selected: str | None, basis: str = D.DEFAULT_BASIS):
+    """Every area and season against the chosen lines; the same whatever line or
+    week the table above is set to."""
+    tables = {a: city.season_severity(a, basis)
+              for a in sorted(city.areas, key=lambda a: short(city, a))}
+    against = "its own lines" if basis == "own" else "the citywide lines"
+    # Which past season rated high or worse in the most areas.
     worst = (pd.concat([t.assign(area=a) for a, t in tables.items()])
              .query("role == 'used'").assign(bad=lambda d: d["cls"].isin(["High", "Very high"]))
              .groupby("season")["bad"].sum().sort_values(ascending=False))
     grid = C.severity_grid(tables, names={a: short(city, a) for a in city.areas}, fmt=city.fmt,
-                           unit=city.info["unit_short"], input_id="sev_click", selected=selected)
+                           unit=city.info["unit_short"], input_id="sev_click", selected=selected,
+                           against=against)
     words = city.info["areas_word"]
+    whose = (f"that {city.info['area_word']}'s own lines" if basis == "own"
+             else "the citywide lines")
     return ui.div(
         ui.h4("Every season, every " + city.info["area_word"]),
-        ui.p(f"Each cell is one season against that {city.info['area_word']}'s own lines "
+        ui.p(f"Each cell is one season against {whose} "
              "(L low, M moderate, H high, VH very high); the last column is this season so far. "
              f"Hover a cell for its peak. In {worst.index[0]}, {int(worst.iloc[0])} of "
-             f"{len(tables)} {words} had a high or very high season by their own lines.",
+             f"{len(tables)} {words} had a high or very high season against {against}.",
              class_="blurb"),
         ui.HTML(grid))
 
 
-def severity_area_block(city: D.CityData, area: str):
-    """One area against its own lines: the sentence and the season strip."""
-    th = city.severity_thresholds(area)
+def severity_area_block(city: D.CityData, area: str, basis: str = D.DEFAULT_BASIS):
+    """One area against the chosen lines: the sentence and the season strip."""
+    own = basis == "own"
+    th = city.severity_thresholds(area, basis)
     its = th["its"]
-    table = city.season_severity(area)
+    table = city.season_severity(area, basis)
     now = table[table["role"] == "current"].iloc[0]
     unit = city.info["unit_short"]
     rows = city.rows(D.PRIMARY, area)
@@ -1336,29 +1407,40 @@ def severity_area_block(city: D.CityData, area: str):
     nxt = next(((k, n) for k, n in C.SEV_LINES if now.peak < its[k]), None)
     head = (f"<strong>{name}</strong>: its highest week so far ({city.fmt(now.peak)} {unit}, week "
             f"of {week_span(now.peak_date)}) makes {now.season} a <strong>{now.cls.lower()}</strong> "
-            "season there so far, against its own history")
+            "season there so far, " + ("against its own history" if own
+                                       else "against the citywide lines"))
     if nxt:
         key, line = nxt
         p = city.exceed_prob(its[key], area=area).get(last["horizon"], np.nan)
-        head += (f": {now.peak / its[key]:.0%} of its {line.lower()} line ({city.fmt(its[key])}). "
+        head += (f": {now.peak / its[key]:.0%} of {'its' if own else 'the'} {line.lower()} line "
+                 f"({city.fmt(its[key])}). "
                  f"The graph model gives a <strong>{C.chance(p)} chance</strong> that the week of "
                  f"{week_span(last['target_date'])} is above it.")
     else:
-        head += ", above even its very-high line."
-    ratio = its["IT50"] / city.severity_thresholds()["its"]["IT50"]
+        head += f", above even {'its' if own else 'the'} very-high line."
+    own_its = city.severity_thresholds(area, "own")["its"]
+    ratio = own_its["IT50"] / city.severity_thresholds(None)["its"]["IT50"]
     top = rows.loc[rows["predicted"].idxmax()]
     strip = C.severity_strip(table, its, fmt=city.fmt, unit=unit, notes=skipped_notes(table),
                              outlook=(top["predicted"], top["lower"], top["upper"],
-                                      f"week of {week_span(top['target_date'])}"))
+                                      f"week of {week_span(top['target_date'])}",
+                                      top["q0.250"], top["q0.750"]))
     return ui.div(
         ui.p(ui.HTML(head), class_="callout"),
         ui.div(
-            ui.h3(f"{name}: every season against its own lines"),
-            ui.p(f"{name}'s lines come from its {th['k']} highest weeks in each of {len(th['top'])} "
-                 f"seasons: geometric mean {city.fmt(np.exp(th['mu']))}, σ = {th['sigma']:.3f}. "
-                 f"They sit at {ratio:.1f}× the citywide ones (moderate from "
-                 f"{city.fmt(its['IT50'])}, high from {city.fmt(its['IT90'])}, very high from "
-                 f"{city.fmt(its['IT98'])}). Same chart as the citywide one above.",
+            ui.h3(f"{name}: every season against " + ("its own lines" if own
+                                                       else "the citywide lines")),
+            ui.p(f"{name}'s own lines come from its {th['k']} highest weeks in each of "
+                 f"{len(th['top'])} seasons: geometric mean {city.fmt(np.exp(th['mu']))}, "
+                 f"σ = {th['sigma']:.3f}. They sit at {ratio:.1f}× the citywide ones (moderate "
+                 f"from {city.fmt(its['IT50'])}, high from {city.fmt(its['IT90'])}, very high "
+                 f"from {city.fmt(its['IT98'])}). Same chart as the citywide one above."
+                 if own else
+                 f"The citywide lines (moderate from {city.fmt(its['IT50'])}, high from "
+                 f"{city.fmt(its['IT90'])}, very high from {city.fmt(its['IT98'])}) applied to "
+                 f"{name}'s own weeks. Its own lines would sit at {ratio:.1f}× these, moderate "
+                 f"from {city.fmt(own_its['IT50'])}: switch “Severity lines” at the top to "
+                 "rate it against its own history.",
                  class_="blurb"),
             ui.HTML(strip), class_="chart-card"))
 
@@ -1398,7 +1480,8 @@ def severity_panel(city: D.CityData, m: str, area: str | None = None, out=ui.out
     top = fc.loc[fc["predicted"].idxmax()]
     strip = C.severity_strip(table, its, fmt=city.fmt, unit=unit, notes=skipped_notes(table),
                              outlook=(top["predicted"], top["lower"], top["upper"],
-                                      f"week of {week_span(top['target_date'])}"))
+                                      f"week of {week_span(top['target_date'])}",
+                                      top["q0.250"], top["q0.750"]))
     weeks = [week_span(d) for d in fc["target_date"]]
     closest = analogs[0] if analogs else None
     chi_its = CHI.severity_thresholds()["its"] if CHI else None
@@ -1409,8 +1492,9 @@ def severity_panel(city: D.CityData, m: str, area: str | None = None, out=ui.out
              "climbs, against the spread of past seasons' worst weeks. The lines are the ones "
              "CDC's method would draw from Boston's own history. The top of the page rates the "
              f"city as a whole (the average of its {len(city.areas)} {city.info['areas_word']}); "
-             f"further down, each {city.info['area_word']} is rated against its own history. "
-             "The same lines give the Low to Very high level of each week on the other tabs; a "
+             f"further down, each {city.info['area_word']} is rated against these citywide lines "
+             "or against its own history, as the “Severity lines” switch at the top says. The "
+             "same lines give the Low to Very high level of each week on the other tabs; a "
              "season takes the level of its highest week.", class_="blurb"),
         ui.p(ui.HTML(head), class_="callout"),
         ui.div(
@@ -1454,12 +1538,14 @@ def severity_panel(city: D.CityData, m: str, area: str | None = None, out=ui.out
                  "high.", class_="note"),
             class_="chart-card"),
         ui.div(
-            ui.h3(f"{city.info['areas_word'].capitalize()}, each against its own lines"),
-            ui.p(f"The same four steps, run on each {city.info['area_word']}'s own weeks. Their "
-                 "usual levels differ several times over, so one set of citywide lines would "
-                 f"rate some {city.info['areas_word']} high every year and others never; like the "
-                 "levels on the other tabs, each is rated against itself. Click a row to see it "
-                 "below.", class_="blurb"),
+            ui.h3(f"{city.info['areas_word'].capitalize()}, one by one"),
+            ui.p("Two ways to rate a neighborhood, picked with “Severity lines” at the top of "
+                 "the page. Citywide lines (the default, and the lines in the paper's "
+                 "actual-vs-predicted plots) use one set for everyone, so they show where the "
+                 "burden is highest: a neighborhood with high rates every winter reads high every "
+                 f"winter. Own lines run the same four steps on each {city.info['area_word']}'s "
+                 "own weeks, so they show where this season is unusual for that place. Click a "
+                 "row to see it below.", class_="blurb"),
             ui.div(ui.input_select("sev_line", "Chance above its",
                                    {k: f"{n.lower()} line" for k, n in C.SEV_LINES}),
                    ui.input_select("sev_h", "Week",
@@ -1480,8 +1566,9 @@ def severity_panel(city: D.CityData, m: str, area: str | None = None, out=ui.out
             ui.h3("How to read this"),
             ui.tags.ul(
                 ui.tags.li("The levels on the other tabs (Low to Very high) are one week against "
-                           "these same lines. A season is rated by its highest week, so it is "
-                           "never below any of its weeks."),
+                           "the citywide lines, or against each neighborhood's own lines if you "
+                           "switch “Severity lines” at the top. A season is rated by its highest "
+                           "week, so it is never below any of its weeks."),
                 ui.tags.li(f"“Against a typical peak” on This week compares the latest week with "
                            f"the median past peak ({city.fmt(city.typical_peak())}). The severity "
                            "lines use the spread of past peaks as well as their middle."),
@@ -1502,6 +1589,112 @@ def severity_panel(city: D.CityData, m: str, area: str | None = None, out=ui.out
                                      href="https://doi.org/10.1093/aje/kwx334", target="_blank"),
                            ".")),
             class_="card"),
+    )
+
+
+# --- recommendations ---------------------------------------------------------------------
+
+def tier_pill(tier: str, small: bool = True):
+    return ui.span(tier, class_=f"pill{' pill-sm' if small else ''} pill-{R.TIER_STATUS[tier]}")
+
+
+def live_caveat(city: D.CityData):
+    """A warning drawn from this season's live scores, when they call for one."""
+    chk = R.live_check(city)
+    if not chk:
+        return None
+    cov, bias = chk["covered95"], chk["bias"]
+    low_cov = min(cov.values()) < 0.85
+    under = np.mean(list(bias.values())) < 0
+    if not (low_cov or under):
+        return None
+    parts = []
+    if under:
+        parts.append(f"has run low on average ({city.fmt(abs(bias[min(bias)]))} under at 1 week "
+                     f"ahead, {city.fmt(abs(bias[max(bias)]))} at {max(bias)} weeks)")
+    if low_cov:
+        parts.append(f"its 95% ranges caught only {min(cov.values()):.0%}–{max(cov.values()):.0%} "
+                     "of what happened")
+    return ui.div(ui.tags.b("Read the tiers as a floor. "),
+                  f"Over the {chk['weeks']} weekly forecasts scored live this season, the graph "
+                  f"model {' and '.join(parts)}. It has been slow to call rises, so a "
+                  "neighborhood marked Prepare may already need Act.", class_="banner")
+
+
+def actions_panel(city: D.CityData):
+    """Each neighborhood's tier and what to consider; static for the week."""
+    recs = R.assess_all(city)
+    counts = {t: sum(r["tier"] == t for r in recs) for t in R.TIERS}
+    tips = {}
+    for r in recs:
+        tips[r["area"]] = (f"{short(city, r['area'])}\n{r['tier']}: {r['why']}\n"
+                           f"Now {city.fmt(r['now'])}, in {r['h_mid']} wk {city.fmt(r['mid'])}\n"
+                           f"{C.ranges(city.rows(D.PRIMARY, r['area']).set_index('horizon').loc[r['h_mid']], city.fmt)}\n"
+                           "Click for details")
+    svg = C.choropleth(city.geo, {r["area"]: r["now"] for r in recs}, BINS[city.key], tips=tips,
+                       classes={r["area"]: f"tier-{r['status']}" for r in recs})
+    city_its = city.severity_thresholds(None)["its"]
+    cards = []
+    for r in recs:
+        b = r["bases"]
+        chg = f" ({r['change'] * 100:+.0f}%)" if np.isfinite(r["change"]) else ""
+        whose = "citywide lines" if r["basis"] == "city" else "its own lines"
+        why = (f"{city.fmt(r['now'])} {city.info['unit_short']} in the week of "
+               f"{week_span(city.origin)}; {city.fmt(r['mid'])} expected for the week of "
+               f"{week_span(r['target_mid'])}{chg}. {r['why'].capitalize()} against {whose}.")
+        cards.append(ui.div(
+            ui.div(ui.span(short(city, r["area"]), class_="rec-name"), tier_pill(r["tier"]),
+                   class_="rec-head"),
+            ui.p(why, class_="rec-why"),
+            ui.tags.ul(*[ui.tags.li(text, class_="rec-new" if new else None)
+                         for text, new in R.actions(r["tier"])])
+            if R.SHOW_ACTIONS else ui.p(R.PLACEHOLDER, class_="rec-why rec-pending"),
+            ui.div("Latest week: ", level_pill(b["city"]["level"]), " citywide · ",
+                   level_pill(b["own"]["level"]), " own lines", class_="rec-levels"),
+            class_=f"rec-card sev-{r['status']}",
+            **{"data-area": r["area"], "data-input": "area_click", "tabindex": "0"}))
+    rules = ui.tags.table(
+        ui.tags.thead(ui.tags.tr(ui.tags.th("Tier"), ui.tags.th("When"))),
+        ui.tags.tbody(*[ui.tags.tr(ui.tags.td(tier_pill(t)), ui.tags.td(R.TIER_MEANING[t]))
+                        for t in R.TIERS]),
+        class_="score-table")
+    return ui.div(
+        preview_banner(city),
+        ui.h2("What to consider in each neighborhood"),
+        ui.p("Suggestions for health-department staff, from fixed rules on this week's numbers "
+             "and the graph model's forecast. Each neighborhood is rated twice: against the "
+             "citywide severity lines (where the burden is high) and against its own lines "
+             "(where this season is unusual for that place). It gets the more urgent of the "
+             "two, so the tier here does not change with the “Severity lines” switch.",
+             class_="blurb"),
+        live_caveat(city),
+        ui.div(*[ui.span(tier_pill(t, small=False), f" {counts[t]} {city.info['areas_word']}"
+                         if counts[t] != 1 else f" 1 {city.info['area_word']}")
+                 for t in reversed(R.TIERS)], class_="rec-summary"),
+        ui.div(
+            ui.div(ui.h3("Tier by neighborhood"),
+                   ui.p("Hover for the reason; click to open the neighborhood.", class_="blurb"),
+                   ui.HTML(svg), class_="card"),
+            ui.div(ui.h3("How the tier is set"), rules,
+                   ui.p(f"“Chance” is the graph model's chance for its most likely week of the "
+                        f"next {max(city.horizons)}, read off its forecast ranges. “Rise” means "
+                        f"the forecast {min(2, max(city.horizons))} weeks ahead is more than 10% "
+                        "above the latest week. Citywide lines: moderate from "
+                        f"{city.fmt(city_its['IT50'])}, high from {city.fmt(city_its['IT90'])}, "
+                        f"very high from {city.fmt(city_its['IT98'])}.", class_="note"),
+                   class_="card"),
+            class_="grid-2"),
+        ui.h3("Neighborhoods, most urgent first"),
+        ui.p("Bold items are new at that tier; the rest carry over from the tiers below.",
+             class_="blurb") if R.SHOW_ACTIONS else None,
+        ui.div(*cards, class_="rec-cards"),
+        ui.p("The tiers are set by fixed rules from a research forecast. They are not BPHC "
+             "policy or medical advice, and they leave out what the forecast can't see: "
+             "hospital capacity, which strain is circulating, vaccine supply and local "
+             "knowledge."
+             + (" The actions follow CDC's seasonal-flu guidance (antivirals for people at "
+                "higher risk, outbreak control in long-term care, vaccination for everyone aged "
+                "6 months and older)." if R.SHOW_ACTIONS else ""), class_="note"),
     )
 
 
@@ -1603,11 +1796,12 @@ def how_panel(download=ui.download_button):
                               "along each range (every quantile), the way CDC's forecasting hubs "
                               "combine teams. It is not trained on its own, and the Track record "
                               "tab scores it like the others."),
-                   ui.tags.li("Levels (low to very high) compare a week with that "
-                              "neighborhood's intensity lines from the moving epidemic method, "
-                              "fitted on its past seasons as in the paper: moderate from the 50% "
-                              "line, high from the 90%, very high from the 98%. The Severity tab "
-                              "works them out."),
+                   ui.tags.li("Levels (low to very high) compare a week with intensity lines "
+                              "from the moving epidemic method, fitted on the post-COVID seasons "
+                              "as in the paper: moderate from the 50% line, high from the 90%, "
+                              "very high from the 98%. By default the lines are citywide; the "
+                              "“Severity lines” switch rates each neighborhood against its own "
+                              "past seasons instead. The Severity tab works them out."),
                    ui.tags.li("The 2025-26 season was used to design the model, so its numbers "
                               "are not independent evidence; the published evaluation uses "
                               "earlier seasons, and 2026-27 is scored live.")),
