@@ -1,11 +1,11 @@
 # Data status
 
-Written by `weekly_update.py` on 2026-12-14 16:20. Check here before an update to see whether a city has a new week.
+Written by `weekly_update.py` on 2026-12-18 14:35. Check here before an update to see whether a city has a new week.
 
 | City | Newest week in the source | Newest forecast | In the app | New week to run? |
 |---|---|---|---|---|
 | Boston | Dec 6 - Dec 12 (BPHC CSVs in ~/GNN-Influenza-Boston/Data/BPHC Flu Data) | Dec 6 - Dec 12 | 2026-12-06 | no |
-| Chicago | Nov 29 - Dec 5 (Chicago portal, posted Fri Dec 11 12:31 CT) | Nov 29 - Dec 5 | 2026-11-29 | no |
+| Chicago | Dec 6 - Dec 12 (Chicago portal, posted Fri Dec 18 12:32 CT) | Dec 6 - Dec 12 | 2026-12-06 | no |
 
 Weeks run Sunday to Saturday. Forecast folders, and `origin` in the app, are named by the start of the newest week they use: forecast 2026-10-18 uses data through Sat Oct 24 and forecasts the four weeks after it.
 
