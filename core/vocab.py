@@ -1,13 +1,17 @@
 """Wording per audience, and which tabs each one sees.
 
-Briefing is for a health-department lead deciding what to say this week: plain
+Public is the default: anyone in Boston checking on flu near them. Plain words,
+no scoring jargon, and no Recommendations tab (its actions are written for
+health-department staff). Briefing is for a health-department lead deciding what to say this week: plain
 words, the graph model up front, no scoring jargon. Analyst keeps the same pages
 and adds the numbers behind them (scores, p-values, the full forecast table).
 """
 
-MODES = {"briefing": "Health department briefing", "analyst": "Analyst"}
+MODES = {"public": "Public", "briefing": "Health department", "analyst": "Analyst"}
+DEFAULT_MODE = "public"
 
 TABS = {
+    "public": ["outlook", "detail", "drivers", "severity", "all", "record", "chicago", "how"],
     "briefing": ["outlook", "detail", "drivers", "severity", "actions", "all", "record", "chicago",
                  "how"],
     "analyst": ["outlook", "detail", "drivers", "severity", "actions", "all", "record", "chicago",

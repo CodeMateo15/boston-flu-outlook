@@ -25,8 +25,10 @@ averaged (the way CDC's forecasting hubs combine teams), all scored against
 | Forecast table | (Analyst view) every number, filterable |
 | How it works | The neighborhood network, how long each model takes to run, data sources, caveats, and CSV / FluSight downloads |
 
-The "I am viewing as" selector switches between a plain-language briefing and an
-analyst view that adds the scores behind each verdict.
+The "I am viewing as" selector has three audiences. **Public** (the default) is
+plain language for anyone checking on flu near them, without the Recommendations
+tab. **Health department** adds Recommendations, the suggested actions for staff.
+**Analyst** adds the scores behind each verdict and the full forecast table.
 
 ## Run locally
 

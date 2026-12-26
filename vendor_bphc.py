@@ -19,10 +19,14 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DEST = Path.home() / "GNN-Influenza-Boston" / "BPHC" / "code" / "outlook"
 FILES = ["app.py", "export_html.py", "core/__init__.py", "core/charts.py", "core/data.py",
-         "core/stage.py", "core/vocab.py", "www/styles.css", "www/app.js"]
+         "core/recommend.py", "core/stage.py", "core/vocab.py", "www/styles.css",
+         "www/app.js"]
 # Boston's boundaries and neighborhood network don't change week to week; publish.py
 # builds them from the research repo's GeoJSON, which BPHC doesn't have.
-STATIC = {"data/boston/geo.json": "boston/geo.json", "data/boston/edges.csv": "boston/edges.csv"}
+STATIC = {"data/boston/geo.json": "boston/geo.json", "data/boston/edges.csv": "boston/edges.csv",
+          # core/recommend.py reads the action wording from here (shown once BPHC signs off).
+          **{f"recommendations/{t}.txt": f"recommendations/{t}.txt"
+             for t in ("monitor", "prepare", "act", "surge")}}
 NOTE = ("Generated copy of boston-flu-outlook/{name}. Edit it there and run "
         "vendor_bphc.py; changes made here are overwritten.")
 COMMENT = {".py": "# {}\n", ".css": "/* {} */\n", ".js": "// {}\n"}
@@ -36,6 +40,7 @@ to write the whole site as one HTML file; you don't run anything in here directl
 - `boston/geo.json`, `boston/edges.csv`: neighborhood boundaries (City of Boston
   official neighborhoods, grouped into BPHC's 14 areas) and which areas border each
   other. They don't change from week to week.
+- `recommendations/`: the action wording for the recommendation tiers.
 - Everything else is a copy: edit it upstream, not here.
 """
 

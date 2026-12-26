@@ -17,6 +17,12 @@ import pandas as pd
 # OUTLOOK_DATA_DIR points the app (or export_html.py) at another published data
 # folder, laid out like data/: one subfolder per city.
 DATA_DIR = Path(os.environ.get("OUTLOOK_DATA_DIR") or Path(__file__).resolve().parents[1] / "data")
+# Several data sources for one city (BPHC's internal MAVEN / NSSP feeds, in the
+# offline site only): export_html.py builds the site once per source and sets these,
+# a JSON {key: label} of every source and the one being built. Unset, as on the
+# public site, there is one source and no "Data" control.
+SOURCES: dict[str, str] = json.loads(os.environ.get("OUTLOOK_SOURCES") or "{}")
+SOURCE: str | None = os.environ.get("OUTLOOK_SOURCE") or None
 QUANTILES = [f"q{q:.3f}" for q in (0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45,
                                    0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95,
                                    0.975, 0.99)]
@@ -45,7 +51,11 @@ CITY_INFO = {
         unit="emergency-department visits for flu-like illness per 100,000 residents",
         unit_short="visits per 100k", fmt="{:.1f}", min_change=2.0,
         source="Boston Public Health Commission, public influenza dashboard (weekly ED "
-               "visits for influenza-like illness by neighborhood)"),
+               "visits for influenza-like illness by neighborhood)",
+        # What the numbers count, in the app's sentences; a source's meta.json
+        # ("display") overrides these and the unit/source above (BPHC's own sources).
+        measure_noun="flu-like illness", indicator="ED visits for flu-like illness",
+        suppressed_note="Small counts are suppressed by BPHC and appear as “not reported”."),
     "chicago": dict(
         label="Chicago", area_word="ZIP code", areas_word="ZIP codes",
         unit="flu-like illness activity level, 1 (minimal) to 10 (very high)",
@@ -112,6 +122,7 @@ class CityData:
     edges: list[tuple[str, str]]
     runtimes: pd.DataFrame | None = None  # seconds per model, horizon and weekly origin
     drivers: pd.DataFrame | None = None   # graph-model attributions, one row per driver
+    bt_area: pd.DataFrame | None = None   # backtest scores per area (stage.area_scores)
     _severity: dict = field(default_factory=dict, repr=False)  # thresholds, by area (None = city)
 
     # --- basics ------------------------------------------------------------
@@ -414,6 +425,8 @@ def _load(key: str) -> CityData | None:
     live = folder / "live_scores.csv"
     live_scores = (pd.read_csv(live, parse_dates=["origin_date", "target_date"], dtype={"area": str})
                    if live.exists() else None)
+    area_file = folder / "backtest_area_scores.csv"
+    bt_area = pd.read_csv(area_file, dtype={"area": str}) if area_file.exists() else None
     runtime = folder / "runtimes.csv"
     runtimes = pd.read_csv(runtime) if runtime.exists() else None
     trust_notes = [line[2:].strip() for line in (folder / "trust.md").read_text().splitlines()
@@ -424,11 +437,13 @@ def _load(key: str) -> CityData | None:
                            dtype={"area": str, "source_area": str}).fillna({"source_area": ""})
                if driver_file.exists() else None)
     city = CityData(
-        key=key, info=CITY_INFO[key], meta=meta, forecast=forecast, history=history,
+        key=key, info={**CITY_INFO[key], **(meta.get("display") or {})}, meta=meta,
+        forecast=forecast, history=history,
         comparison=pd.read_csv(folder / "backtest_comparison.csv"),
         bt_scores=pd.read_csv(folder / "backtest_scores.csv"), live_scores=live_scores,
         trust_notes=trust_notes, geo=json.loads((folder / "geo.json").read_text()),
-        edges=list(zip(edges["a"], edges["b"])), runtimes=runtimes, drivers=drivers)
+        edges=list(zip(edges["a"], edges["b"])), runtimes=runtimes, drivers=drivers,
+        bt_area=bt_area)
     return city
 
 
@@ -445,7 +460,8 @@ def flusight(city: CityData, model: str | None = None) -> pd.DataFrame:
                   value_vars=cols, var_name="q", value_name="value")
     return pd.DataFrame({
         "model": long["model"], "reference_date": long["origin_date"].dt.date,
-        "target": "wk inc flu rate" if city.key == "boston" else "wk ili activity level",
+        "target": (city.meta.get("display") or {}).get(
+            "flusight_target", "wk inc flu rate" if city.key == "boston" else "wk ili activity level"),
         "horizon": long["horizon"], "target_end_date": long["target_date"].dt.date,
         "location": long["area"], "output_type": "quantile",
         "output_type_id": long["q"].str[1:].astype(float), "value": long["value"].round(3),

@@ -101,7 +101,8 @@ def fan_chart(history: pd.Series, forecasts: dict[str, pd.DataFrame], *, unit: s
     """Observed weeks, then each model's median for 1-4 weeks ahead. The first model
     in `forecasts` other than "same as last week" gets the 50% and 95% bands; the
     others are lines only, so the bands never pile up. "Same as last week" is a
-    yardstick (the latest week carried forward), so it never carries a range.
+    yardstick (the latest week carried forward), so its range (used in scoring) is
+    not drawn.
     `lines` (name -> value) are severity lines, drawn dashed across the chart; the
     scale stretches to show the next one above the data when it is near."""
     origin = history.dropna().index.max()
@@ -316,7 +317,9 @@ def coverage_dots(table: pd.DataFrame, width=560, height=None) -> str:
     """How often the truth fell inside the 50% and the 95% range, per model and
     horizon. A hollow ring marks the 50% range, a filled dot the 95% range; each
     has its own target line. Rows are model x horizon."""
-    rows = table.sort_values(["model", "horizon"])
+    order = list(MODEL_CLASS)
+    rows = (table.assign(_o=table["model"].map(lambda m: order.index(m) if m in order else 99))
+            .sort_values(["_o", "horizon"]))
     has50 = "coverage50" in rows and rows["coverage50"].notna().any()
     height = height or 30 + 22 * len(rows)
     l, r = 200, 24
@@ -347,6 +350,134 @@ def coverage_dots(table: pd.DataFrame, width=560, height=None) -> str:
         if p50 is not None:
             out.append(f'<circle class="ring {cls}" cx="{X(p50):.1f}" cy="{y}" r="5"/>')
         out.append(f'<circle class="dot {cls}" cx="{X(p95):.1f}" cy="{y}" r="5"/></g>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def _model_order(models) -> list[str]:
+    """Reference first (drawn underneath), then the catalogue order, graph model last
+    (drawn on top)."""
+    order = list(MODEL_CLASS)
+    ms = sorted(models, key=lambda m: order.index(m) if m in order else 99)
+    ms = [m for m in ms if m == "persistence"] + [m for m in ms if m not in ("persistence", "gnn_st")]
+    return ms + [m for m in models if m == "gnn_st"]
+
+
+def wis_timeline(table: pd.DataFrame, *, unit: str, width: int = 760, panel_h: int = 190) -> str:
+    """Mean WIS of each weekly forecast this season, one panel per weeks-ahead,
+    one line per model. `table` has model, horizon, origin_date and wis (already
+    averaged over areas). One y-scale for every panel, so the panels compare."""
+    horizons = sorted(int(h) for h in table["horizon"].unique())
+    origins = sorted(table["origin_date"].unique())
+    if not horizons or not origins:
+        return ""
+    cols = 2
+    rows_n = math.ceil(len(horizons) / cols)
+    pw = width / cols
+    height = rows_n * panel_h
+    ticks = nice_ticks(float(table["wis"].max()) * 1.05)
+    ymax = ticks[-1]
+    x0, x1 = pd.Timestamp(origins[0]), pd.Timestamp(origins[-1])
+    span = max((x1 - x0).days, 1)
+    models = _model_order(list(table["model"].unique()))
+    out = [f'<svg class="chart wistime" viewBox="0 0 {width} {height}" role="img" '
+           f'aria-label="Weighted interval score of each weekly forecast this season">']
+    for i, h in enumerate(horizons):
+        ox, oy = (i % cols) * pw, (i // cols) * panel_h
+        l, r, t, b = ox + 40, ox + pw - 14, oy + 24, oy + panel_h - 24
+        X = lambda d: l + (pd.Timestamp(d) - x0).days / span * (r - l)
+        Y = lambda v: b - v / ymax * (b - t)
+        out.append(f'<text class="direct" x="{l}" y="{oy + 14}">{h} week{"s" if h > 1 else ""} ahead</text>')
+        for v in ticks:
+            out.append(f'<line class="grid" x1="{l}" x2="{r}" y1="{Y(v):.1f}" y2="{Y(v):.1f}"/>'
+                       f'<text class="tick" x="{l - 6}" y="{Y(v) + 4:.1f}" text-anchor="end">{_fmt_tick(v)}</text>')
+        out.append(f'<line class="axis" x1="{l}" x2="{r}" y1="{b:.1f}" y2="{b:.1f}"/>')
+        labelled = origins if len(origins) <= 6 else origins[::max(1, len(origins) // 4)]
+        for d in labelled:
+            out.append(f'<text class="tick" x="{X(d):.1f}" y="{b + 15:.1f}" text-anchor="middle">{_date(d)}</text>')
+        sub = table[table["horizon"] == h]
+        for m in models:
+            s = sub[sub["model"] == m].sort_values("origin_date")
+            if s.empty:
+                continue
+            cls = MODEL_CLASS.get(m, "s1")
+            pts = [(X(d), Y(v)) for d, v in zip(s["origin_date"], s["wis"])]
+            out.append(f'<path class="line {cls}{" lead" if m == "gnn_st" else ""}" d="{_path(pts)}"/>')
+            if m == "gnn_st":
+                out += [f'<circle class="dot {cls}" cx="{x:.1f}" cy="{y:.1f}" r="3"/>' for x, y in pts]
+        step = (r - l) / max(len(origins) - 1, 1)
+        for d in origins:
+            at = sub[sub["origin_date"] == d].set_index("model")["wis"]
+            if at.empty:
+                continue
+            lines = [f"Forecast of {_date(d)}, {h} wk ahead", f"WIS ({unit}), lower is better:"]
+            lines += [f"{MODEL_SHORT.get(m, m)}: {v:.2f}" for m, v in at.sort_values().items()]
+            x = X(d)
+            out.append(f'<g class="col" data-tip="{esc(chr(10).join(lines))}">'
+                       f'<rect class="hit" x="{x - step / 2:.1f}" y="{t}" width="{step:.1f}" height="{b - t:.1f}"/>'
+                       f'<line class="guide" x1="{x:.1f}" x2="{x:.1f}" y1="{t}" y2="{b:.1f}"/></g>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def lookback(history: pd.Series, rows: pd.DataFrame, ref: pd.DataFrame | None, origin, *,
+             unit: str, fmt, width: int = 760, height: int = 280, before: int = 8) -> str:
+    """What an archived forecast said against what then happened: the reported
+    line through the weeks it covered, the forecast median with its 95% range from
+    the origin, and each target week marked inside or outside that range. `ref` is
+    "same as last week" for the same origin, drawn as a line for comparison."""
+    origin = pd.Timestamp(origin)
+    x1 = max(pd.Timestamp(rows["target_date"].max()), origin)
+    hist = history.loc[origin - pd.Timedelta(weeks=before):x1]
+    seen = hist.loc[:origin].dropna()
+    last = seen.iloc[-1] if len(seen) else np.nan
+    top = max([hist.max(), rows["upper"].max(), rows["predicted"].max()])
+    fr = Frame(width, height, hist.index.min() if len(hist) else origin, x1, top * 1.05)
+    out = [f'<svg class="chart fan lookback" viewBox="0 0 {width} {height}" role="img" '
+           f'aria-label="An archived forecast against what was reported">', fr.grid(unit)]
+    out.append(f'<line class="today" x1="{fr.x(origin):.1f}" x2="{fr.x(origin):.1f}" y1="{fr.t}" '
+               f'y2="{fr.y(0):.1f}"/><text class="today-label" x="{fr.x(origin) + 4:.1f}" '
+               f'y="{fr.t + 10}">forecast made</text>')
+    rows = rows.sort_values("target_date")
+    dates = [origin] + list(rows["target_date"])
+    out.append(f'<path class="band95 s1" d="{_band(fr, dates, [last] + list(rows["lower"]), [last] + list(rows["upper"]))}"/>')
+    if ref is not None and len(ref):
+        ref = ref.sort_values("target_date")
+        rp = [(fr.x(d), fr.y(v)) for d, v in zip([origin] + list(ref["target_date"]),
+                                                  [last] + list(ref["predicted"]))]
+        out.append(f'<path class="line fc sref" d="{_path(rp)}"/>')
+    med = [(fr.x(d), fr.y(v)) for d, v in zip(dates, [last] + list(rows["predicted"]))]
+    out.append(f'<path class="line fc s1" d="{_path(med)}"/>')
+    out += [f'<circle class="dot s1" cx="{x:.1f}" cy="{y:.1f}" r="4"/>' for x, y in med[1:]]
+    out.append(f'<path class="line obs" d="{_path([(fr.x(d), fr.y(v)) for d, v in hist.items()])}"/>')
+    for row in rows.itertuples():
+        a = hist.get(pd.Timestamp(row.target_date), np.nan)
+        if not np.isfinite(a):
+            continue
+        cls = "lb-hit" if row.lower <= a <= row.upper else "lb-miss"
+        out.append(f'<circle class="{cls}" cx="{fr.x(row.target_date):.1f}" cy="{fr.y(a):.1f}" r="5.5"/>')
+    weeks = list(hist.index) + [d for d in rows["target_date"] if d not in hist.index]
+    step = (fr.x(weeks[1]) - fr.x(weeks[0])) if len(weeks) > 1 else 20
+    for d in weeks:
+        d = pd.Timestamp(d)
+        lines = [f"Week of {_date(d)}"]
+        a = hist.get(d, np.nan)
+        lines.append(f"Reported: {fmt(a)}" if np.isfinite(a) else "Reported: not yet")
+        hit = rows[rows["target_date"] == d]
+        if len(hit):
+            r = hit.iloc[0]
+            lines.append(f"Graph model said {fmt(r['predicted'])} (95%: {fmt(r['lower'])}–{fmt(r['upper'])})")
+            if np.isfinite(a):
+                lines.append("Inside the 95% range" if r["lower"] <= a <= r["upper"]
+                             else "Outside the 95% range")
+            if ref is not None:
+                rr = ref[ref["target_date"] == d]
+                if len(rr):
+                    lines.append(f"Same as last week: {fmt(rr.iloc[0]['predicted'])}")
+        x = fr.x(d)
+        out.append(f'<g class="col" data-tip="{esc(chr(10).join(lines))}">'
+                   f'<rect class="hit" x="{x - step / 2:.1f}" y="{fr.t}" width="{step:.1f}" height="{fr.y(0) - fr.t:.1f}"/>'
+                   f'<line class="guide" x1="{x:.1f}" x2="{x:.1f}" y1="{fr.t}" y2="{fr.y(0):.1f}"/></g>')
     out.append("</svg>")
     return "".join(out)
 
